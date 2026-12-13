@@ -68,6 +68,7 @@ internal open class AppoxeeImpl(
     private val TAG = AppoxeeImpl::class.java.name
 
     private val mutex = Mutex()
+    private val registrationMutex = Mutex()
 
     @Volatile
     internal var initialization = SdkInitialization(options)
@@ -239,12 +240,18 @@ internal open class AppoxeeImpl(
 
         // check device registration
         // update if exist or register new device
-        validateRegistration()?.let {
-            val device = fetchDeviceIfExpired(it)
-            currentCoroutineContext().ensureActive()
-            check(initialization === attempt) { "SDK initialization was superseded" }
-            notifyMappIntelligence(device)
-            updateReadyStatus(true, MappResult.Success(device))
+        registrationMutex.withLock {
+            val registered = validateRegistration()
+            if (registered != null) {
+                val device = fetchDeviceIfExpired(registered)
+                currentCoroutineContext().ensureActive()
+                check(initialization === attempt) { "SDK initialization was superseded" }
+                notifyMappIntelligence(device)
+                updateReadyStatus(true, MappResult.Success(device))
+            } else if (initialization === attempt) {
+                currentCoroutineContext().ensureActive()
+                updateReadyStatus(false, MappResult.Error(Throwable("Device registration is unavailable")))
+            }
         }
 
         // fetch InApp Configuration parameters
@@ -253,6 +260,28 @@ internal open class AppoxeeImpl(
 
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal suspend fun validateRegistration(): DevicePayload? {
+        storage.getLogoutState()?.let { state ->
+            if (!state.logoutComplete) {
+                applyLogout(state.pushEnabled)
+                val device = storage.getDevicePayload()
+                if (device != null) return device
+                // Recovery failed: clear the broken logout state and fall through
+                // to the normal registration path to register a fresh anonymous device.
+                storage.saveLogoutState(null, null)
+                return@let
+            }
+
+            val cachedDevice = storage.getDevicePayload()?.takeIf(state::matches)
+                ?: appoxeeAdapter.getDevice()
+                ?: return null
+            val newRegistration = deviceProvider.generateRegistrationDevice()
+            val updates = storage.getRegistrationDevice()?.getChangedParams(newRegistration).orEmpty()
+            if (updates.isNotEmpty()) appoxeeAdapter.updateDevice(state.alias, updates)
+            storage.saveRegistrationDevice(newRegistration)
+            updateOptStatus(cachedDevice, null)
+            return storage.getDevicePayload()?.takeIf(state::matches) ?: cachedDevice
+        }
+
         // get cached device from local storage
         val devicePayload: DevicePayload? = storage.getDevicePayload()
 
@@ -403,9 +432,23 @@ internal open class AppoxeeImpl(
         // delete old registration data if still exists
         migrationHelper.deleteOldRegistration()
 
-        // get device payload from server after new registration
+        // Use only what the register response returned — a GET request here would use the
+        // hardware key to look up the device on the backend and could restore a previous
+        // registration (e.g. after app reinstall on the same device). Only local storage
+        // determines whether the device is registered; the backend is not consulted.
+        val stored = storage.getDevicePayload() ?: return null
         Logger.d(TAG, "validateRegistration - new device registered; udidHashed != null")
-        return appoxeeAdapter.getDevice()
+        val registered = if (stored.udidHashed != null) stored else {
+            DevicePayload(
+                dmcUserId = stored.dmcUserId,
+                udidHashed = deviceProvider.getUniqueDeviceId(),
+                pushTokenBk = stored.pushTokenBk,
+                pushToken = stored.pushToken,
+                alias = stored.alias,
+            ).also { storage.saveDevicePayload(it) }
+        }
+        storage.updateDeviceFetchTimestamp()
+        return registered
     }
 
     private suspend fun saveValidatedRegistration(
@@ -462,7 +505,9 @@ internal open class AppoxeeImpl(
 
     override fun setAlias(alias: String, resendCustomAttributes: Boolean): Call<String?> =
         buildHttpCall {
-            appoxeeAdapter.setAlias(alias, resendCustomAttributes)?.dmcUserId
+            registrationMutex.withLock {
+                appoxeeAdapter.setAlias(alias, resendCustomAttributes)?.dmcUserId
+            }
         }
 
     override fun getAlias(): Call<String?> = buildHttpCall {
@@ -571,20 +616,11 @@ internal open class AppoxeeImpl(
     }
 
     override fun logout(pushEnabled: Boolean): Call<Boolean> = buildHttpCall {
-        storage.saveDevicePayload(null)
-        storage.saveRegistrationDevice(null)
-        val device = appoxeeContainer.deviceProvider.generateRegistrationDevice()
-        val response = appoxeeAdapter.logout(device)
-        val metadata = response.data?.metadata
-        if (!response.isSuccess() || metadata?.error == true ||
-            (metadata != null && metadata.statusCode !in 200..299)) {
-            return@buildHttpCall false
-        }
-        updateOptState(pushEnabled, null)
+        registrationMutex.withLock { applyLogout(pushEnabled, restoreReadiness = true) }
     }
 
     override fun enablePush(enabled: Boolean, token: String?): Call<Boolean> = buildHttpCall {
-        updateOptState(enabled, token)
+        registrationMutex.withLock { updateOptState(enabled, token) }
     }
 
     override fun isPushEnabled(): Call<Boolean> = buildHttpCall {
@@ -619,21 +655,46 @@ internal open class AppoxeeImpl(
     }
 
 
-    private suspend fun updateOptState(enabled: Boolean, token: String?): Boolean {
-        val fbToken = try {
-            token?.trim()
-                .orEmpty()
-                .ifEmpty { FirebaseMessaging.getInstance().token.await() }
-        } catch (e: Exception) {
-            Logger.e(TAG, "updateOptState() - failed to fetch push token: $e")
-            return false
-        }
-        return try {
-            if (enabled) {
-                appoxeeAdapter.optIn(fbToken)
-            } else {
-                appoxeeAdapter.optOut(fbToken)
+    private suspend fun applyLogout(
+        pushEnabled: Boolean,
+        token: String? = null,
+        restoreReadiness: Boolean = false,
+    ): Boolean {
+        val attempt = initialization
+        val result = try {
+            appoxeeAdapter.logout(deviceProvider.generateRegistrationDevice(), pushEnabled) {
+                firebaseToken(token)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.e(TAG, "Failed to complete device logout", e)
+            false
+        }
+        if (restoreReadiness && initialization === attempt) {
+            storage.getDevicePayload()?.let { device ->
+                currentCoroutineContext().ensureActive()
+                notifyMappIntelligence(device)
+                updateReadyStatus(true, MappResult.Success(device))
+            }
+        }
+        return result
+    }
+
+    private suspend fun firebaseToken(token: String? = null): String? =
+        (token?.trim().orEmpty().ifEmpty { FirebaseMessaging.getInstance().token.await() })
+            .takeIf(String::isNotBlank)
+
+    private suspend fun updateOptState(enabled: Boolean, token: String?): Boolean {
+        return try {
+            val fbToken = firebaseToken(token) ?: return false
+            val logoutState = storage.getLogoutState()
+            if (logoutState != null && !logoutState.logoutComplete && !logoutState.requiresRegistration) {
+                appoxeeAdapter.logout(deviceProvider.generateRegistrationDevice(), enabled) { fbToken }
+            } else if (enabled) appoxeeAdapter.optIn(fbToken)
+            else appoxeeAdapter.optOut(fbToken)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(TAG, "updateOptState() - failed to update opt state: $e")
             false
@@ -708,7 +769,10 @@ internal open class AppoxeeImpl(
             if (initialization !== attempt) return@withContext
             val work = channelWork
             mIsReady.set(status)
-            if (status) changingChannel = false
+            if (status) {
+                attempt.complete(ready = true)
+                changingChannel = false
+            }
             observersProvider.notify(status, mappResult)
             if (status) work.scope.launch(dispatcherProvider.defaultDispatcher) {
                 while (isReady() && initialization === attempt && channelWork === work) {
@@ -831,12 +895,17 @@ internal open class AppoxeeImpl(
     }
 
     override fun updateFirebaseToken(token: String): Call<Boolean> = buildHttpCall {
-        val device =
-            storage.getDevicePayload() ?: appoxeeAdapter.getDevice() ?: return@buildHttpCall false
-        if (device.pushToken?.isNotEmpty() == true) {
-            appoxeeAdapter.optIn(token)
-        } else {
-            appoxeeAdapter.optOut(token)
+        registrationMutex.withLock {
+            val pendingLogout = storage.getLogoutState()?.takeIf { !it.logoutComplete }
+            if (pendingLogout != null) {
+                return@withLock applyLogout(pendingLogout.pushEnabled, token, restoreReadiness = true)
+            }
+            val device = storage.getDevicePayload() ?: appoxeeAdapter.getDevice() ?: return@withLock false
+            if (device.pushToken?.isNotEmpty() == true) {
+                appoxeeAdapter.optIn(token)
+            } else {
+                appoxeeAdapter.optOut(token)
+            }
         }
     }
 

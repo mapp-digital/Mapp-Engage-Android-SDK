@@ -31,6 +31,7 @@ internal class PrefsStorageImpl(
 ) : Storage {
 
     private val devicePayloadKey = stringPreferencesKey("devicePayload")
+    private val logoutStateKey = stringPreferencesKey("logoutState")
     private val registerDeviceKey = stringPreferencesKey("registerDevice")
     private val timestampKey = longPreferencesKey("timestamp")
     private val deviceFetchTimestampKey = longPreferencesKey("deviceFetchTimestamp")
@@ -188,6 +189,44 @@ internal class PrefsStorageImpl(
                 }
                 null
             }
+        }
+    }
+
+    override suspend fun getLogoutState(): LogoutState? =
+        dataStore.data.first()[logoutStateKey]?.let { value ->
+            val json = JSONObject(value)
+            LogoutState(
+                alias = json.getString("alias"),
+                dmcUserId = json.getString("dmcUserId"),
+                requiresRegistration = json.getBoolean("requiresRegistration"),
+                pushEnabled = when {
+                    json.has("pushEnabled") -> json.getBoolean("pushEnabled")
+                    json.has("pendingPushEnabled") -> json.getBoolean("pendingPushEnabled")
+                    else -> false
+                },
+                logoutComplete = when {
+                    json.has("logoutComplete") -> json.getBoolean("logoutComplete")
+                    else -> !json.has("pendingPushEnabled")
+                }
+            )
+        }
+
+    override suspend fun saveLogoutState(state: LogoutState?, device: DevicePayload?) {
+        dataStore.edit { prefs ->
+            if (state == null) {
+                prefs.remove(logoutStateKey)
+            } else {
+                prefs[logoutStateKey] = JSONObject()
+                    .put("alias", state.alias)
+                    .put("dmcUserId", state.dmcUserId)
+                    .put("requiresRegistration", state.requiresRegistration)
+                    .put("pushEnabled", state.pushEnabled)
+                    .put("logoutComplete", state.logoutComplete)
+                    .toString()
+            }
+            if (device == null) prefs.remove(devicePayloadKey)
+            else prefs[devicePayloadKey] = device.toJSON().toString()
+            prefs.remove(deviceFetchTimestampKey)
         }
     }
 

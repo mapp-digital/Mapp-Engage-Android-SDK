@@ -15,6 +15,7 @@ import com.appoxee.internal.network.EngageApi
 import com.appoxee.internal.network.exceptions.ClientException
 import com.appoxee.internal.network.exceptions.ServerException
 import com.appoxee.internal.network.response.Response
+import com.appoxee.internal.storage.InMemoryStorageImpl
 import com.appoxee.internal.storage.Storage
 import com.appoxee.internal.util.LibraryExtensions.toUtcString
 import com.google.common.truth.Truth
@@ -24,6 +25,10 @@ import io.mockk.coVerifyOrder
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.unmockkAll
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Before
@@ -42,6 +47,7 @@ class AppoxeeAdapterTest {
     fun setUp() {
         engageApi = mockk(relaxed = true)
         storage = mockk(relaxed = true)
+        coEvery { storage.getLogoutState() } returns null
 
         appoxeeAdapter = spyk(AppoxeeAdapter(engageApi, storage))
     }
@@ -49,6 +55,189 @@ class AppoxeeAdapterTest {
     @After
     fun tearDown() {
         unmockkAll()
+    }
+
+    @Test
+    fun `rejected logout identity stays out of the cache and can be retried with a new adapter`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val previousAlias = "identified"
+        val previousId = "identified-user"
+        val anonymousAlias = "AUTO_app_hash"
+        val anonymousId = "anonymous-user"
+        val token = "firebase-token"
+        val model = RegisterDevice(osName = "Android")
+        val optInDevice = DevicePayload(alias = anonymousAlias, dmcUserId = anonymousId, pushToken = token)
+        deviceStorage.saveDevicePayload(DevicePayload(alias = previousAlias, dmcUserId = previousId))
+        coEvery { engageApi.registerDevice(model, previousAlias) } returnsMany listOf(
+            Response.success(200, ResponseData(payload = RegisterPayload(previousId, anonymousAlias))),
+            Response.success(200, ResponseData(payload = RegisterPayload("", anonymousAlias))),
+            Response.success(200, ResponseData(payload = RegisterPayload(anonymousId, anonymousAlias)))
+        )
+        coEvery { engageApi.optIn(token) } returns Response.success(
+            200, ResponseData(payload = DefaultResponse(anonymousId, emptyList()))
+        )
+        coEvery { engageApi.getDevice() } returnsMany listOf(
+            Response.success(200, ResponseData(payload = DevicePayload(alias = anonymousAlias, dmcUserId = previousId))),
+            Response.success(200, ResponseData(payload = optInDevice))
+        )
+
+        val adapter = AppoxeeAdapter(engageApi, deviceStorage)
+        Truth.assertThat(adapter.logout(model, true) { token }).isFalse()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isNull()
+        Truth.assertThat(adapter.getDevice()).isNull()
+        Truth.assertThat(deviceStorage.getLogoutState()?.dmcUserId).isEqualTo(previousId)
+
+        val restartedAdapter = AppoxeeAdapter(engageApi, deviceStorage)
+        Truth.assertThat(restartedAdapter.logout(model, true) { token }).isFalse()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isNull()
+        coVerify(exactly = 0) { engageApi.optIn(any()) }
+        coVerify(exactly = 1) { engageApi.getDevice() }
+
+        Truth.assertThat(restartedAdapter.logout(model, true) { token }).isTrue()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isSameInstanceAs(optInDevice)
+        Truth.assertThat(deviceStorage.getLogoutState()?.logoutComplete).isTrue()
+    }
+
+    @Test
+    fun `logout rejects mismatched identity and retries push without registering again`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val identified = DevicePayload(alias = "identified", dmcUserId = "identified-user")
+        val anonymousAlias = "AUTO_app_hash"
+        val anonymousId = "anonymous-user"
+        val token = "firebase-token"
+        val model = RegisterDevice(osName = "Android")
+        val wrongDevice = DevicePayload(alias = anonymousAlias, dmcUserId = identified.dmcUserId, pushToken = token)
+        val optedOut = DevicePayload(alias = anonymousAlias, dmcUserId = anonymousId)
+        val optedIn = DevicePayload(alias = anonymousAlias, dmcUserId = anonymousId, pushToken = token)
+        deviceStorage.saveDevicePayload(identified)
+        coEvery { engageApi.registerDevice(model, identified.alias) } returns Response.success(
+            200, ResponseData(payload = RegisterPayload(anonymousId, anonymousAlias))
+        )
+        coEvery { engageApi.optIn(token) } coAnswers {
+            Truth.assertThat(deviceStorage.getDevicePayload()?.alias).isEqualTo(anonymousAlias)
+            Response.success(200, ResponseData(payload = DefaultResponse("", emptyList())))
+        }
+        coEvery { engageApi.getDevice() } returnsMany listOf(
+            Response.success(200, ResponseData(payload = wrongDevice)),
+            Response.success(200, ResponseData(payload = wrongDevice)),
+            Response.success(200, ResponseData(payload = optedOut)),
+            Response.success(200, ResponseData(payload = optedIn))
+        )
+
+        val adapter = AppoxeeAdapter(engageApi, deviceStorage)
+        Truth.assertThat(adapter.logout(model, true) { token }).isFalse()
+        Truth.assertThat(adapter.getDevice()).isNull()
+        Truth.assertThat(deviceStorage.getDevicePayload()?.dmcUserId).isEqualTo(anonymousId)
+        Truth.assertThat(deviceStorage.getDevicePayload()?.pushToken).isNull()
+        Truth.assertThat(adapter.logout(model, true) { token }).isFalse()
+        Truth.assertThat(adapter.logout(model, true) { token }).isTrue()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isSameInstanceAs(optedIn)
+        coVerify(exactly = 1) { engageApi.registerDevice(model, identified.alias) }
+    }
+
+    @Test
+    fun `logout serializes with an in flight device refresh`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val identified = DevicePayload(alias = "identified", dmcUserId = "identified-user")
+        val anonymous = DevicePayload(alias = "AUTO_app_hash", dmcUserId = "anonymous-user")
+        val model = RegisterDevice(osName = "Android")
+        val token = "firebase-token"
+        val refreshStarted = CompletableDeferred<Unit>()
+        val finishRefresh = CompletableDeferred<Unit>()
+        deviceStorage.saveDevicePayload(identified)
+        coEvery { engageApi.getDevice() } coAnswers {
+            val device = if (deviceStorage.getDevicePayload()?.alias == identified.alias) {
+                refreshStarted.complete(Unit)
+                finishRefresh.await()
+                identified
+            } else {
+                anonymous
+            }
+            Response.success(200, ResponseData(payload = device))
+        }
+        coEvery { engageApi.registerDevice(model, identified.alias) } returns Response.success(
+            200, ResponseData(payload = RegisterPayload("anonymous-user", "AUTO_app_hash"))
+        )
+        coEvery { engageApi.optOut(token) } returns Response.success(
+            200, ResponseData(payload = DefaultResponse("", emptyList()))
+        )
+
+        val adapter = AppoxeeAdapter(engageApi, deviceStorage)
+        val refresh = async { adapter.getDevice() }
+        refreshStarted.await()
+        val logoutStarted = CompletableDeferred<Unit>()
+        val logout = async {
+            logoutStarted.complete(Unit)
+            adapter.logout(model, false) { token }
+        }
+        logoutStarted.await()
+        coVerify(exactly = 0) { engageApi.registerDevice(any(), any()) }
+        finishRefresh.complete(Unit)
+
+        Truth.assertThat(refresh.await()).isSameInstanceAs(identified)
+        Truth.assertThat(logout.await()).isTrue()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isSameInstanceAs(anonymous)
+    }
+
+    @Test
+    fun `logout detaches the identified contact when the Firebase token is unavailable`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val model = RegisterDevice(osName = "Android")
+        deviceStorage.saveDevicePayload(DevicePayload(alias = "identified", dmcUserId = "old-user"))
+        coEvery { engageApi.registerDevice(model, "identified") } returns Response.success(
+            200, ResponseData(payload = RegisterPayload("anonymous-user", "AUTO_app_hash"))
+        )
+
+        Truth.assertThat(AppoxeeAdapter(engageApi, deviceStorage).logout(model, true) { null }).isFalse()
+        Truth.assertThat(deviceStorage.getDevicePayload()?.dmcUserId).isEqualTo("anonymous-user")
+        Truth.assertThat(deviceStorage.getDevicePayload()?.pushToken).isNull()
+        Truth.assertThat(deviceStorage.getLogoutState()?.logoutComplete).isFalse()
+        Truth.assertThat(deviceStorage.getLogoutState()?.pushEnabled).isTrue()
+        coVerify(exactly = 0) { engageApi.optIn(any()) }
+    }
+
+    @Test
+    fun `legacy anonymous alias does not validate a reused contact ID`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val model = RegisterDevice(osName = "Android")
+        val legacy = DevicePayload(alias = "AUTO_app_hash", dmcUserId = "unverified-user")
+        deviceStorage.saveDevicePayload(legacy)
+        coEvery { engageApi.registerDevice(model, legacy.alias) } returns Response.success(
+            200, ResponseData(payload = RegisterPayload("unverified-user", "AUTO_app_hash"))
+        )
+
+        Truth.assertThat(AppoxeeAdapter(engageApi, deviceStorage).logout(model, true) { "token" }).isFalse()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isNull()
+        Truth.assertThat(deviceStorage.getLogoutState()?.requiresRegistration).isTrue()
+        coVerify(exactly = 0) { engageApi.optIn(any()) }
+    }
+
+    @Test
+    fun `logout retry can verify an already applied registration after cancellation`() = runTest {
+        val deviceStorage = InMemoryStorageImpl()
+        val model = RegisterDevice(osName = "Android")
+        val token = "firebase-token"
+        val anonymous = DevicePayload(alias = "AUTO_app_hash", dmcUserId = "new-user", pushToken = token)
+        val sent = CompletableDeferred<Unit>()
+        deviceStorage.saveDevicePayload(DevicePayload(alias = "identified", dmcUserId = "old-user"))
+        coEvery { engageApi.registerDevice(model, "identified") } coAnswers {
+            sent.complete(Unit)
+            awaitCancellation()
+        }
+        val first = async { AppoxeeAdapter(engageApi, deviceStorage).logout(model, true) { token } }
+        sent.await()
+        first.cancelAndJoin()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isNull()
+        Truth.assertThat(deviceStorage.getLogoutState()?.requiresRegistration).isTrue()
+
+        coEvery { engageApi.registerDevice(model, "identified") } throws
+            ClientException(400, "Previous alias is no longer registered", null)
+        coEvery { engageApi.getDevice() } returns Response.success(200, ResponseData(payload = anonymous))
+        coEvery { engageApi.optIn(token) } returns Response.success(
+            200, ResponseData(payload = DefaultResponse("", emptyList()))
+        )
+        Truth.assertThat(AppoxeeAdapter(engageApi, deviceStorage).logout(model, true) { token }).isTrue()
+        Truth.assertThat(deviceStorage.getDevicePayload()).isSameInstanceAs(anonymous)
     }
 
     @Test
@@ -262,7 +451,7 @@ class AppoxeeAdapterTest {
             }
 
             val response = appoxeeAdapter.setAlias("12345")
-            Truth.assertThat(response).isNotNull()
+            Truth.assertThat(response?.dmcUserId).isEqualTo("user12345")
             coVerify(exactly = 0) { engageApi.setAlias(any(String::class)) } //no network call
         }
     }

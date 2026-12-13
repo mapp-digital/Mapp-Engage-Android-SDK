@@ -14,6 +14,11 @@ internal interface Storage {
 
     suspend fun getDevicePayload(): DevicePayload?
 
+    suspend fun getLogoutState(): LogoutState?
+
+    /** Keep the active identity and logout recovery state in the same storage transaction. */
+    suspend fun saveLogoutState(state: LogoutState?, device: DevicePayload?)
+
     suspend fun getDeviceFetchTimestamp(): Long
 
     suspend fun updateDeviceFetchTimestamp()

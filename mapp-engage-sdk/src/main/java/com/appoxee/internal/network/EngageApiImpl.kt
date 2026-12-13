@@ -116,10 +116,12 @@ internal class EngageApiImpl(
     }
 
     override suspend fun registerDevice(
-        register: RegisterDevice
+        register: RegisterDevice,
+        alias: String?,
     ): Response<ResponseData<RegisterPayload>> {
         return executeDevicePutRequest(
             actions = register,
+            alias = alias,
             adapter = BaseAdapter { RegisterPayload.fromJSON(it) }
         )
     }
