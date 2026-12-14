@@ -74,6 +74,7 @@ class AppoxeeImplAndroidTest {
         engageApiImpl = mockk<EngageApiImpl>(relaxed = true)
 
         storage = mockk<InMemoryStorageImpl>(relaxed = true)
+        coEvery { storage.getLogoutState() } returns null
 
         appoxee = spyk(AppoxeeImpl(context, appoxeeOptions, testDispatchers, observersProvider))
 

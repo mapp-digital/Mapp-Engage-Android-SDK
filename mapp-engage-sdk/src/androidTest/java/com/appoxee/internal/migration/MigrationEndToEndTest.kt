@@ -8,6 +8,7 @@ import com.appoxee.internal.AppoxeeAdapter
 import com.appoxee.internal.AppoxeeImpl
 import com.appoxee.internal.TestDispatchersProvider
 import com.appoxee.internal.model.response.DevicePayload
+import com.appoxee.internal.model.response.RegisterPayload
 import com.appoxee.internal.provider.ObserversProvider
 import com.appoxee.internal.storage.InMemoryStorageImpl
 import com.appoxee.shared.AppoxeeOptions
@@ -36,7 +37,7 @@ import java.io.File
  * Writes real v6 files and SharedPreferences, runs the real [AppoxeeImpl.validateRegistration]
  * migration path, and asserts that the v7 [InMemoryStorageImpl] contains the expected data.
  *
- * Only the network boundary ([AppoxeeAdapter.getDevice]) and Firebase ([AppoxeeImpl.updateOptStatus])
+ * Only the network boundary (lookup and registration) and Firebase ([AppoxeeImpl.updateOptStatus])
  * are mocked — everything else (file I/O, JSON parsing, storage writes) uses production code.
  */
 class MigrationEndToEndTest {
@@ -86,7 +87,7 @@ class MigrationEndToEndTest {
      * Builds an [AppoxeeImpl] spy with:
      * - real [MigrationHelperImpl] (reads actual files and SharedPrefs)
      * - real [InMemoryStorageImpl] (lets us read written values back)
-     * - spy on [AppoxeeAdapter] with [AppoxeeAdapter.getDevice] returning [fakeDevice]
+     * - spy on [AppoxeeAdapter] with a backend lookup and a fresh registration response
      * - [AppoxeeImpl.updateOptStatus] stubbed to avoid Firebase
      *
      * [StandardTestDispatcher] is used so the coroutine launched by `init` does NOT run
@@ -102,6 +103,10 @@ class MigrationEndToEndTest {
         val realMigration = MigrationHelperImpl(context)
         val mockAdapter = spyk(AppoxeeAdapter(mockk(relaxed = true), storage)) {
             coEvery { getDevice() } returns fakeDevice
+            coEvery { register(any()) } coAnswers {
+                storage.saveDevicePayload(fakeDevice)
+                RegisterPayload(checkNotNull(fakeDevice.dmcUserId), fakeDevice.alias)
+            }
         }
         val sut = spyk(AppoxeeImpl(context as Application, options, dispatchers, ObserversProvider()))
         every { sut.storage } returns storage

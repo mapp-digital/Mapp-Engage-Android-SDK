@@ -187,6 +187,28 @@ internal class EngageApiImplTest {
     }
 
     @Test
+    fun `logout registration includes the previous alias only when supplied`() = runTest {
+        unmockkConstructor(Request.Put::class)
+        every { deviceProvider.getUniqueDeviceId() } returns "device-key"
+        val api = EngageApiImpl(networkClient, storage, deviceProvider)
+        val requests = mutableListOf<Request>()
+        coEvery {
+            networkClient.execute(capture(requests), any<ResponseAdapter<ResponseData<RegisterPayload>>>())
+        } returns Response.success(200, ResponseData(payload = RegisterPayload("anonymous-user", "AUTO_app_hash")))
+
+        val registration = RegisterDevice(osName = "Android")
+        api.registerDevice(registration)
+        api.registerDevice(registration, alias = "previous-alias")
+
+        Truth.assertThat(requests[0].requestBody!!.asJson().has("alias")).isFalse()
+        val logoutBody = requests[1].requestBody!!.asJson()
+        Truth.assertThat(logoutBody.getString("key")).isEqualTo("device-key")
+        Truth.assertThat(logoutBody.getString("alias")).isEqualTo("previous-alias")
+        Truth.assertThat(logoutBody.getJSONObject("actions").getJSONObject("register").has("pushToken"))
+            .isFalse()
+    }
+
+    @Test
     fun `get device includes cached alias and requested fields`() = runTest {
         unmockkConstructor(Request.Put::class)
         val alias = "user@example.com"

@@ -19,6 +19,7 @@ import com.appoxee.internal.network.response.Response
 internal interface EngageApi {
     suspend fun registerDevice(
         register: RegisterDevice,
+        alias: String? = null,
     ): Response<ResponseData<RegisterPayload>>
 
     suspend fun getDevice(): Response<ResponseData<DevicePayload>>

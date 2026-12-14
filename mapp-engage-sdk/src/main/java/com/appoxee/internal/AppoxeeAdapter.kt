@@ -15,9 +15,13 @@ import com.appoxee.internal.model.response.inapp.InappResponse
 import com.appoxee.internal.model.response.inbox.InboxMessagesResponse
 import com.appoxee.internal.network.EngageApi
 import com.appoxee.internal.network.response.Response
+import com.appoxee.internal.storage.LogoutState
 import com.appoxee.internal.storage.Storage
 import com.appoxee.internal.util.LibraryExtensions.toUtcString
 import com.appoxee.internal.util.Logger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Date
 import java.util.Objects
 
@@ -26,6 +30,8 @@ internal class AppoxeeAdapter(
     private val engageApi: EngageApi,
     private val storage: Storage,
 ) {
+    private val identityMutex = Mutex()
+
     /**
      * Get device payload from server and save it to a local storage
      */
@@ -34,7 +40,8 @@ internal class AppoxeeAdapter(
         return getDevice()
     }
 
-    internal suspend fun register(deviceModel: RegisterDevice): RegisterPayload? {
+    internal suspend fun register(deviceModel: RegisterDevice): RegisterPayload? = identityMutex.withLock {
+        if (storage.getLogoutState() != null) return@withLock null
         val response = engageApi.registerDevice(deviceModel)
         val payload = if (response.isSuccess()) response.data?.payload else null
         payload?.let {
@@ -49,7 +56,7 @@ internal class AppoxeeAdapter(
                 )
             )
         }
-        return payload
+        payload
     }
 
     internal suspend fun updateDevice(
@@ -64,12 +71,16 @@ internal class AppoxeeAdapter(
     internal suspend fun setAlias(
         alias: String,
         resendCustomAttributes: Boolean = false
-    ): DevicePayload? {
+    ): DevicePayload? = identityMutex.withLock {
         require(!(alias.isEmpty())) { throw IllegalArgumentException("Alias can not be empty!") }
+        val logoutState = storage.getLogoutState()
+        check(logoutState?.requiresRegistration != true || !alias.startsWith("AUTO_")) {
+            "An anonymous alias cannot replace a pending logout"
+        }
         val device = storage.getDevicePayload()
         // new alias same as old alias
         if (Objects.equals(device?.alias, alias)) {
-            return device
+            return@withLock device
         }
         // alias has changed, update value to a server
         val response = engageApi.setAlias(alias)
@@ -85,11 +96,12 @@ internal class AppoxeeAdapter(
                 pushToken = device?.pushToken,
                 alias = alias
             )
-            storage.saveDevicePayload(updatedDevice)
+            if (logoutState == null) storage.saveDevicePayload(updatedDevice)
+            else storage.saveLogoutState(null, updatedDevice)
             if (resendCustomAttributes) {
                 resyncCustomAttributes()
             }
-            return updatedDevice
+            updatedDevice
         } else {
             throw Throwable(
                 response.error?.message ?: response.data?.metadata?.errorMessage
@@ -102,10 +114,16 @@ internal class AppoxeeAdapter(
         return storage.getDevicePayload()?.alias ?: ""
     }
 
-    internal suspend fun getDevice(): DevicePayload? {
+    internal suspend fun getDevice(): DevicePayload? = identityMutex.withLock {
+        refreshDevice(storage.getLogoutState())
+    }
+
+    private suspend fun refreshDevice(logoutState: LogoutState?): DevicePayload? {
+        if (logoutState?.requiresRegistration == true) return null
         val result = engageApi.getDevice()
         if (result.isSuccess() && result.data?.metadata?.error != true) {
             result.data?.payload?.let { devicePayload ->
+                if (logoutState != null && !logoutState.matches(devicePayload)) return null
                 storage.saveDevicePayload(devicePayload)
                 storage.updateDeviceFetchTimestamp()
             }
@@ -114,24 +132,28 @@ internal class AppoxeeAdapter(
         return null
     }
 
-    internal suspend fun optIn(pushToken: String, refreshDevice: Boolean = true): Boolean {
+    internal suspend fun optIn(pushToken: String, refreshDevice: Boolean = true): Boolean = identityMutex.withLock {
+        val logoutState = storage.getLogoutState()
+        if (logoutState?.requiresRegistration == true) return@withLock false
         val device = storage.getDevicePayload()
         if (pushToken == device?.pushToken) {
-            return true
+            return@withLock true
         }
         val response = engageApi.optIn(pushToken = pushToken)
-        if (refreshDevice) getDevice()
-        return response.isSuccess()
+        if (refreshDevice) refreshDevice(logoutState)
+        response.isSuccess()
     }
 
-    internal suspend fun optOut(pushToken: String, refreshDevice: Boolean = true): Boolean {
+    internal suspend fun optOut(pushToken: String, refreshDevice: Boolean = true): Boolean = identityMutex.withLock {
+        val logoutState = storage.getLogoutState()
+        if (logoutState?.requiresRegistration == true) return@withLock false
         val device = storage.getDevicePayload()
         if (Objects.equals(pushToken, device?.pushTokenBk)) {
-            return true
+            return@withLock true
         }
         val response = engageApi.optOut(pushTokenBk = pushToken)
-        if (refreshDevice) getDevice()
-        return response.isSuccess()
+        if (refreshDevice) refreshDevice(logoutState)
+        response.isSuccess()
     }
 
     internal suspend fun getAppConfig(): Response<ResponseData<AppConfigPayload>> {
@@ -266,7 +288,91 @@ internal class AppoxeeAdapter(
     }
 
     internal suspend fun logout(
-        device: RegisterDevice,
-    ): Response<ResponseData<RegisterPayload>> =
-        engageApi.registerDevice(device)
+        registration: RegisterDevice,
+        pushEnabled: Boolean,
+        resolvePushToken: suspend () -> String?,
+    ): Boolean = identityMutex.withLock {
+        val existingState = storage.getLogoutState()
+        val cachedDevice = storage.getDevicePayload()
+        val state = existingState ?: beginLogout(cachedDevice, pushEnabled) ?: return@withLock false
+        val anonymous = if (state.requiresRegistration) {
+            registerAnonymous(registration, state, pushEnabled, retrying = existingState != null)
+                ?: run {
+                    if (existingState == null) storage.saveLogoutState(null, cachedDevice)
+                    return@withLock false
+                }
+        } else {
+            state.copy(pushEnabled = pushEnabled).also { next ->
+                val device = cachedDevice?.takeIf(next::matches)
+                    ?: DevicePayload(dmcUserId = next.dmcUserId, alias = next.alias)
+                storage.saveLogoutState(next, device)
+            }
+        }
+
+        val pushToken = resolvePushToken()?.takeIf(String::isNotBlank) ?: return@withLock false
+        val updated = if (pushEnabled) engageApi.optIn(pushToken) else engageApi.optOut(pushToken)
+        if (!updated.isAccepted()) return@withLock false
+        val updatedId = updated.data?.payload?.dmcUserId
+        if (!updatedId.isNullOrBlank() && updatedId != anonymous.dmcUserId) return@withLock false
+        val lookup = engageApi.getDevice()
+        val device = lookup.data?.payload ?: return@withLock false
+        if (!lookup.isAccepted() || !anonymous.matches(device)) return@withLock false
+
+        val applied = if (pushEnabled) device.pushToken == pushToken else device.pushToken.isNullOrEmpty()
+        storage.saveLogoutState(if (applied) anonymous.copy(logoutComplete = true) else anonymous, device)
+        storage.updateDeviceFetchTimestamp()
+        applied
+    }
+
+    private suspend fun beginLogout(cachedDevice: DevicePayload?, pushEnabled: Boolean): LogoutState? {
+        val device = cachedDevice?.takeIf { !it.alias.isNullOrBlank() && !it.dmcUserId.isNullOrBlank() }
+            ?: engageApi.getDevice().takeIf { it.isAccepted() }?.data?.payload
+            ?: return null
+        val alias = device.alias?.takeIf(String::isNotBlank) ?: return null
+        val dmcUserId = device.dmcUserId?.takeIf(String::isNotBlank) ?: return null
+        return LogoutState(alias, dmcUserId, requiresRegistration = true, pushEnabled = pushEnabled, logoutComplete = false)
+            .also { storage.saveLogoutState(it, null) }
+    }
+
+    private suspend fun registerAnonymous(
+        registration: RegisterDevice,
+        previous: LogoutState,
+        pushEnabled: Boolean,
+        retrying: Boolean,
+    ): LogoutState? {
+        val pending = previous.copy(pushEnabled = pushEnabled)
+        if (pending != previous) storage.saveLogoutState(pending, null)
+        val response = try {
+            engageApi.registerDevice(registration, alias = previous.alias)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (!retrying) throw error
+            null
+        }
+        val registered = response?.takeIf { it.isAccepted() }?.data?.payload
+        val anonymous = anonymousIdentity(registered?.alias, registered?.dmcUserId, pending)
+            ?: (if (retrying) findCompletedRegistration(pending) else null)
+            ?: return null
+
+        storage.saveLogoutState(anonymous, DevicePayload(alias = anonymous.alias, dmcUserId = anonymous.dmcUserId))
+        storage.saveRegistrationDevice(registration)
+        return anonymous
+    }
+
+    private suspend fun findCompletedRegistration(previous: LogoutState): LogoutState? {
+        // A cancelled request may have reached the server. The active cache is empty,
+        // so this lookup uses the device key to discover the result of that registration.
+        val device = engageApi.getDevice().takeIf { it.isAccepted() }?.data?.payload ?: return null
+        return anonymousIdentity(device.alias, device.dmcUserId, previous)
+    }
+
+    private fun anonymousIdentity(alias: String?, id: String?, previous: LogoutState): LogoutState? {
+        if (alias == null || !alias.startsWith("AUTO_") || alias.length == "AUTO_".length) return null
+        if (id.isNullOrBlank() || id == previous.dmcUserId) return null
+        return previous.copy(alias = alias, dmcUserId = id, requiresRegistration = false)
+    }
+
+    private fun Response<out ResponseData<*>>.isAccepted(): Boolean =
+        isSuccess() && data?.metadata?.let { !it.error && it.statusCode in 200..299 } != false
 }

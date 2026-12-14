@@ -11,6 +11,7 @@ internal class InMemoryStorageImpl(private val cacheValidity: Long = TimeUnit.DA
     Storage {
 
     private var devicePayload: DevicePayload? = null
+    private var logoutState: LogoutState? = null
     private var registerDevice: RegisterDevice? = null
     private var initOptions: AppoxeeOptions? = null
     private var appConfigPayload: AppConfigPayload? = null
@@ -25,6 +26,7 @@ internal class InMemoryStorageImpl(private val cacheValidity: Long = TimeUnit.DA
 
     override suspend fun clearRegistration() {
         devicePayload = null
+        logoutState = null
         deviceFetchTimestamp = 0
         registerDevice = null
         initOptions = null
@@ -41,6 +43,14 @@ internal class InMemoryStorageImpl(private val cacheValidity: Long = TimeUnit.DA
 
     override suspend fun getDevicePayload(): DevicePayload? {
         return devicePayload
+    }
+
+    override suspend fun getLogoutState(): LogoutState? = logoutState
+
+    override suspend fun saveLogoutState(state: LogoutState?, device: DevicePayload?) {
+        logoutState = state
+        devicePayload = device
+        deviceFetchTimestamp = 0L
     }
 
     override suspend fun getDeviceFetchTimestamp(): Long = deviceFetchTimestamp

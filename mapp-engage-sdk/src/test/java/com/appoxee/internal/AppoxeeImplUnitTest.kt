@@ -23,6 +23,7 @@ import com.appoxee.internal.network.NetworkClient
 import com.appoxee.internal.network.response.Response
 import com.appoxee.internal.provider.DeviceProvider
 import com.appoxee.internal.provider.ObserversProvider
+import com.appoxee.internal.storage.LogoutState
 import com.appoxee.internal.storage.Storage
 import com.appoxee.internal.ui.push.base.PushManager
 import com.appoxee.internal.ui.push.base.PushManagerImpl
@@ -168,6 +169,7 @@ class AppoxeeImplUnitTest {
 
         mockDeviceProvider = mockk(relaxed = true)
         mockStorage = mockk<Storage>(relaxed = true)
+        coEvery { mockStorage.getLogoutState() } returns null
         coEvery { mockStorage.getDeviceFetchTimestamp() } returns System.currentTimeMillis()
         mockEngageApi = mockk(relaxed = true)
         mockMigrationHelper = mockk(relaxed = true)
@@ -235,33 +237,31 @@ class AppoxeeImplUnitTest {
     }
 
     @Test
-    fun `fresh install application with v7 sdk`() = runTest {
-        coEvery { mockStorage.getDevicePayload() } coAnswers { null }
-        coEvery { mockStorage.getRegistrationDevice() } coAnswers { null }
-
-        coEvery { mockDeviceProvider.generateRegistrationDevice() } coAnswers { mockRegisterDevice }
-
-        coEvery { mockAppoxeeAdapter.register(any()) } coAnswers { mockk() }
-        coEvery { mockAppoxeeAdapter.getDevice() } coAnswers { mockDevicePayload }
-
+    fun `fresh installation uses the identity from the register response`() = runTest {
+        var cachedDevice: DevicePayload? = null
+        coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
+        coEvery { mockStorage.getRegistrationDevice() } returns null
+        coEvery { mockDeviceProvider.generateRegistrationDevice() } returns mockRegisterDevice
+        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } coAnswers {
+            cachedDevice = mockDevicePayload
+            RegisterPayload(checkNotNull(mockDevicePayload.dmcUserId), mockDevicePayload.alias)
+        }
         coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
 
-        // execute validation
-        sut.validateRegistration()
+        Truth.assertThat(sut.validateRegistration()).isEqualTo(mockDevicePayload)
 
-        // verify order or calling functions when application installed for the first time
         coVerifyOrder {
             mockAppoxeeAdapter.register(mockRegisterDevice)
-            sut.updateOptStatus(null, any(), refreshDevice = false)
-            mockAppoxeeAdapter.getDevice()
+            sut.updateOptStatus(null, null, refreshDevice = false)
             mockStorage.saveRegistrationDevice(mockRegisterDevice)
             mockStorage.saveDevicePayload(mockDevicePayload)
         }
+        coVerify(exactly = 0) { mockAppoxeeAdapter.getDevice() }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `registration refreshes device once after updating push status`() = testScope.runTest {
+    fun `changed registration refreshes device once after updating push status`() = testScope.runTest {
         // Finish constructor initialization before isolating each registration path.
         advanceUntilIdle()
         mockkStatic(FirebaseMessaging::class)
@@ -280,8 +280,7 @@ class AppoxeeImplUnitTest {
             200, ResponseData(payload = DefaultResponse("user1234", emptyList()))
         )
 
-        // Fresh installation, changed registration opted in, and changed registration opted out.
-        for (device in listOf(null, mockDevicePayload, DevicePayload(udidHashed = "device-id"))) {
+        for (device in listOf(mockDevicePayload, DevicePayload(udidHashed = "device-id"))) {
             clearMocks(mockAppoxeeAdapter, mockEngageApi, answers = false)
             coEvery { mockStorage.getDevicePayload() } returns device
 
@@ -303,7 +302,7 @@ class AppoxeeImplUnitTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `failed registration refresh retains identity from register response`() = testScope.runTest {
+    fun `fresh registration retains its identity even when a hardware lookup would return an old contact`() = testScope.runTest {
         advanceUntilIdle()
         clearMocks(mockStorage, answers = false)
         var cachedDevice: DevicePayload? = null
@@ -320,14 +319,16 @@ class AppoxeeImplUnitTest {
             200, ResponseData(payload = RegisterPayload("registered-user", "AUTO_app_hash"))
         )
         coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
-        coEvery { mockAppoxeeAdapter.getDevice() } returns null
+        every { mockDeviceProvider.getUniqueDeviceId() } returns "local-device-id"
+        coEvery { mockAppoxeeAdapter.getDevice() } returns mockDevicePayload
 
         val result = sut.validateRegistration()
 
-        Truth.assertThat(result).isNull()
+        Truth.assertThat(result?.dmcUserId).isEqualTo("registered-user")
         Truth.assertThat(cachedDevice?.alias).isEqualTo("AUTO_app_hash")
         Truth.assertThat(cachedDevice?.dmcUserId).isEqualTo("registered-user")
-        Truth.assertThat(cachedDevice?.udidHashed).isNull()
+        Truth.assertThat(cachedDevice?.udidHashed).isEqualTo("local-device-id")
+        coVerify(exactly = 0) { mockAppoxeeAdapter.getDevice() }
         coVerify(exactly = 0) { mockStorage.saveDevicePayload(null) }
     }
 
@@ -489,26 +490,31 @@ class AppoxeeImplUnitTest {
                 tenantId = "888888"
             )
         )
-        coEvery { mockStorage.getDevicePayload() } coAnswers { null }
+        var cachedDevice: DevicePayload? = null
+        coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
+        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } coAnswers {
+            cachedDevice = mockDevicePayload
+            RegisterPayload(checkNotNull(mockDevicePayload.dmcUserId), mockDevicePayload.alias)
+        }
         coEvery { mockStorage.getRegistrationDevice() } coAnswers { null }
         coEvery { mockMigrationHelper.getRegistrationOptions() } coAnswers { oldOptions }
         coEvery { mockMigrationHelper.fetchRegistrationData() } coAnswers { mockOldRegistration }
-        coEvery { mockAppoxeeAdapter.getDevice() } coAnswers { mockDevicePayload }
         coEvery { mockDeviceProvider.generateRegistrationDevice() } coAnswers { mockRegisterDevice }
         coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
 
         // execute validation
         sut.validateRegistration()
 
-        // verify that only registration data fetched from server and updated opt state
+        // Confirm the new registration is saved before deleting v6 registration.
         coVerifyOrder {
             mockMigrationHelper.getRegistrationOptions()
             mockMigrationHelper.fetchRegistrationData()
             mockAppoxeeAdapter.register(mockRegisterDevice)
             sut.updateOptStatus(null, mockOldRegistration, refreshDevice = false)
-            mockAppoxeeAdapter.getDevice()
+            mockStorage.saveDevicePayload(mockDevicePayload)
             mockMigrationHelper.deleteOldRegistration()
         }
+        coVerify(exactly = 0) { mockAppoxeeAdapter.getDevice() }
     }
 
     @Test
@@ -596,24 +602,103 @@ class AppoxeeImplUnitTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun `logout with push enabled restores anonymous alias and keeps that identity on repeat`() =
+        testScope.runTest {
+            advanceUntilIdle()
+            clearMocks(mockEngageApi, answers = false)
+            val anonymousAlias = "AUTO_app_hash"
+            val pushToken = "logout-token"
+            var cachedDevice: DevicePayload? = DevicePayload(
+                dmcUserId = "initial-anonymous-user",
+                alias = anonymousAlias,
+                udidHashed = "device-id",
+                pushToken = pushToken
+            )
+            val loggedOutDevice = DevicePayload(
+                dmcUserId = "logged-out-user",
+                alias = anonymousAlias,
+                udidHashed = "device-id",
+                pushToken = pushToken
+            )
+            val metadata = Metadata(error = false, statusCode = 200)
+            coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
+            coEvery { mockStorage.saveDevicePayload(any()) } answers {
+                cachedDevice = firstArg<DevicePayload?>()
+            }
+            var logoutState: LogoutState? = null
+            coEvery { mockStorage.getLogoutState() } answers { logoutState }
+            coEvery { mockStorage.saveLogoutState(any(), any()) } answers {
+                logoutState = firstArg<LogoutState?>()
+                cachedDevice = secondArg<DevicePayload?>()
+            }
+            coEvery { mockDeviceProvider.generateRegistrationDevice() } returns mockRegisterDevice
+            coEvery { mockAppoxeeAdapter.getDevice() } coAnswers { callOriginal() }
+            coEvery { mockEngageApi.setAlias("first-alias") } returns Response.success(
+                200, ResponseData(metadata, DefaultResponse("first-user", emptyList()))
+            )
+            coEvery { mockEngageApi.setAlias("second-alias") } returns Response.success(
+                200, ResponseData(metadata, DefaultResponse("second-user", emptyList()))
+            )
+            coEvery { mockEngageApi.registerDevice(mockRegisterDevice, "second-alias") } returns Response.success(
+                200, ResponseData(metadata, RegisterPayload("logged-out-user", anonymousAlias))
+            )
+            coEvery { mockEngageApi.optIn(pushToken) } returns Response.success(
+                200, ResponseData(metadata, DefaultResponse("logged-out-user", emptyList()))
+            )
+            coEvery { mockEngageApi.getDevice() } returns Response.success(
+                200, ResponseData(metadata, loggedOutDevice)
+            )
+            mockkStatic(FirebaseMessaging::class)
+            val messaging = mockk<FirebaseMessaging>()
+            every { FirebaseMessaging.getInstance() } returns messaging
+            every { messaging.token } returns Tasks.forResult(pushToken)
+
+            Truth.assertThat(sut.setAlias("first-alias", false).asSuspend().getData())
+                .isEqualTo("first-user")
+            Truth.assertThat(sut.setAlias("second-alias", false).asSuspend().getData())
+                .isEqualTo("second-user")
+
+            Truth.assertThat(sut.logout(true).asSuspend().getData()).isTrue()
+            Truth.assertThat(cachedDevice?.alias).isEqualTo(anonymousAlias)
+            Truth.assertThat(cachedDevice?.dmcUserId).isEqualTo("logged-out-user")
+            Truth.assertThat(sut.isPushEnabled().asSuspend().getData()).isTrue()
+
+            val firstLogoutUserId = cachedDevice?.dmcUserId
+            Truth.assertThat(sut.logout(true).asSuspend().getData()).isTrue()
+            Truth.assertThat(cachedDevice?.alias).isEqualTo(anonymousAlias)
+            Truth.assertThat(cachedDevice?.dmcUserId).isEqualTo(firstLogoutUserId)
+            Truth.assertThat(sut.isPushEnabled().asSuspend().getData()).isTrue()
+
+            coVerify(exactly = 1) { mockEngageApi.registerDevice(mockRegisterDevice, "second-alias") }
+            coVerify(exactly = 2) { mockEngageApi.optIn(pushToken) }
+            coVerify(exactly = 0) { mockEngageApi.optOut(any()) }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun `logout returns false when backend rejects registration reset`() = testScope.runTest {
         advanceUntilIdle()
-        clearMocks(mockAppoxeeAdapter, answers = false)
-        coEvery { mockAppoxeeAdapter.logout(any()) } returns
+        mockLogoutFirebaseToken()
+        clearMocks(mockEngageApi, answers = false)
+        coEvery { mockEngageApi.registerDevice(any(), mockDevicePayload.alias) } returns
             Response.error(IllegalStateException("Reset rejected"))
 
         val result = sut.logout(false).asSuspend()
 
         Truth.assertThat(result.getData()).isFalse()
-        coVerify(exactly = 0) { mockAppoxeeAdapter.optOut(any(), any()) }
+        coVerify(exactly = 0) { mockEngageApi.optOut(any()) }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `logout returns false when backend reports an application error`() = testScope.runTest {
         advanceUntilIdle()
-        coEvery { mockAppoxeeAdapter.logout(any()) } returns Response.success(
-            200, ResponseData(metadata = Metadata(error = true, statusCode = 400))
+        mockLogoutFirebaseToken()
+        coEvery { mockEngageApi.registerDevice(any(), mockDevicePayload.alias) } returns Response.success(
+            200, ResponseData(
+                metadata = Metadata(error = true, statusCode = 400),
+                payload = RegisterPayload("anonymous-user", "AUTO_app_hash")
+            )
         )
 
         Truth.assertThat(sut.logout(false).asSuspend().getData()).isFalse()
@@ -621,21 +706,62 @@ class AppoxeeImplUnitTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `logout returns actual opt out result after successful registration reset`() = testScope.runTest {
+    fun `logout with push disabled requires both accepted opt out and disabled device readback`() = testScope.runTest {
         advanceUntilIdle()
-        coEvery { mockAppoxeeAdapter.logout(any()) } returns Response.success(
-            200, ResponseData(metadata = Metadata(error = false, statusCode = 200))
+        val token = mockLogoutFirebaseToken()
+        val alias = "AUTO_app_hash"
+        val anonymousId = "anonymous-user"
+        val metadata = Metadata(error = false, statusCode = 200)
+        coEvery { mockEngageApi.registerDevice(any(), mockDevicePayload.alias) } returns Response.success(
+            200, ResponseData(metadata, RegisterPayload(anonymousId, alias))
         )
-        val firebaseMessaging = mockk<FirebaseMessaging>()
-        mockkStatic(FirebaseMessaging::class)
-        every { FirebaseMessaging.getInstance() } returns firebaseMessaging
-        every { firebaseMessaging.token } returns Tasks.forResult("logout-token")
-        coEvery { mockAppoxeeAdapter.optOut("logout-token", any()) } returns false
+        coEvery { mockEngageApi.optOut(token) } returns Response.error(IllegalStateException("Opt-out rejected"))
 
         Truth.assertThat(sut.logout(false).asSuspend().getData()).isFalse()
 
-        coEvery { mockAppoxeeAdapter.optOut("logout-token", any()) } returns true
+        coEvery { mockEngageApi.optOut(token) } returns Response.success(
+            200, ResponseData(metadata, DefaultResponse(anonymousId, emptyList()))
+        )
+        coEvery { mockEngageApi.getDevice() } returnsMany listOf(
+            Response.success(200, ResponseData(metadata, DevicePayload(dmcUserId = anonymousId, alias = alias, pushToken = token))),
+            Response.success(200, ResponseData(metadata, DevicePayload(dmcUserId = anonymousId, alias = alias, pushTokenBk = token)))
+        )
+        Truth.assertThat(sut.logout(false).asSuspend().getData()).isFalse()
         Truth.assertThat(sut.logout(false).asSuspend().getData()).isTrue()
+    }
+
+    private fun mockLogoutFirebaseToken(): String {
+        val token = "logout-token"
+        val firebaseMessaging = mockk<FirebaseMessaging>()
+        mockkStatic(FirebaseMessaging::class)
+        every { FirebaseMessaging.getInstance() } returns firebaseMessaging
+        every { firebaseMessaging.token } returns Tasks.forResult(token)
+        return token
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `recovered logout completes initialization and same options can reuse it`() = testScope.runTest {
+        advanceUntilIdle()
+        sut.mIsReady.set(false)
+        val attempt = sut.initialization
+        attempt.complete(ready = false)
+        val pending = LogoutState("identified", "old-user", requiresRegistration = true, pushEnabled = true, logoutComplete = false)
+        val anonymous = DevicePayload(alias = "AUTO_app_hash", dmcUserId = "anonymous-user")
+        var cachedDevice: DevicePayload? = null
+        coEvery { mockStorage.getLogoutState() } returns pending
+        coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
+        coEvery { mockAppoxeeAdapter.logout(any(), true, any()) } coAnswers {
+            cachedDevice = anonymous
+            true
+        }
+
+        Truth.assertThat(sut.logout(true).asSuspend().getData()).isTrue()
+        Truth.assertThat(sut.isReady()).isTrue()
+        Truth.assertThat(attempt.status).isEqualTo(SdkInitialization.Status.READY)
+        sut.reengage(mockOptions)
+        Truth.assertThat(sut.initialization).isSameInstanceAs(attempt)
+        Truth.assertThat(sut.isReady()).isTrue()
     }
 
     @Test
