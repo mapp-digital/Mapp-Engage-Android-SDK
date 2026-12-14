@@ -185,7 +185,6 @@ public class com.appoxee.shared.MappMessagingService extends com.google.firebase
   public static final com.appoxee.shared.MappMessagingService$Companion Companion;
   public com.appoxee.shared.MappMessagingService();
   public static final com.appoxee.shared.MappMessagingService getInstance();
-  public static final com.appoxee.internal.container.PushContainer access$getPushContainer$p(com.appoxee.shared.MappMessagingService);
   public static final com.appoxee.shared.MappMessagingService access$getInstance$cp();
   public void onCreate();
   public void onMessageReceived(com.google.firebase.messaging.RemoteMessage);
