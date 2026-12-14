@@ -2,6 +2,13 @@
 
 All notable changes to the Mapp Engage Android SDK are documented in this file.
 
+## [7.1.5] - 2026-12-14
+
+### Bug Fixes
+
+- **Android logout** — `logout(true)` detaches the device from the identified contact, verifies and stores a new anonymous `dmcUserId`, and keeps push enabled. If logout is interrupted, the SDK retains the pending operation so it can retry. [SDK-2259](https://mapp.atlassian.net/browse/SDK-2259)
+- **Push delivery after an SDK upgrade** — Normal-priority pushes that arrive before the first v7 app launch are saved for background processing. The SDK waits for v6-to-v7 migration to complete and retries when Android Doze delays network access. [SDK-2223](https://mapp.atlassian.net/browse/SDK-2223)
+
 ## [7.1.4] - Unreleased
 
 ### Bug Fixes
