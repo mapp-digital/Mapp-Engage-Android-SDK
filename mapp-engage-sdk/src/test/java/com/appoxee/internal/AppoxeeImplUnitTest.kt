@@ -64,6 +64,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -387,8 +388,8 @@ class AppoxeeImplUnitTest {
     }
 
     @Test
-    fun `migrate from v6 to v7 with the same channel`() = testScope.runTest {
-        coEvery { mockStorage.getDevicePayload() } coAnswers { null }
+    fun `resume same channel migration when the v7 device has already been cached`() = testScope.runTest {
+        coEvery { mockStorage.getDevicePayload() } returns mockDevicePayload
         coEvery { mockStorage.getRegistrationDevice() } coAnswers { null }
         coEvery { mockMigrationHelper.getRegistrationOptions() } coAnswers { mockOptions }
         coEvery { mockMigrationHelper.fetchRegistrationData() } coAnswers { mockOldRegistration }
@@ -430,7 +431,7 @@ class AppoxeeImplUnitTest {
     }
 
     @Test
-    fun `migrate from v6 to v7 - getDevice returns no valid payload - v6 data preserved until fallback registration`() =
+    fun `same channel lookup failure preserves v6 registration for a retry`() =
         testScope.runTest {
             coEvery { mockStorage.getDevicePayload() } coAnswers { null }
             coEvery { mockStorage.getRegistrationDevice() } coAnswers { null }
@@ -441,15 +442,9 @@ class AppoxeeImplUnitTest {
             coEvery { mockDeviceProvider.generateRegistrationDevice() } coAnswers { mockRegisterDevice }
             coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
 
-            sut.validateRegistration()
-
-            // register() must be called because getDevice() did not return a valid device
-            coVerify(exactly = 1) { mockAppoxeeAdapter.register(mockRegisterDevice) }
-
-            // deleteOldRegistration must be called exactly once — only from the fallback
-            // re-registration path, NOT from the migration guard (which is the fix).
-            // Without the fix this would be called twice.
-            coVerify(exactly = 1) { mockMigrationHelper.deleteOldRegistration() }
+            assertNull(sut.validateRegistration())
+            coVerify(exactly = 0) { mockAppoxeeAdapter.register(any()) }
+            coVerify(exactly = 0) { mockMigrationHelper.deleteOldRegistration() }
 
             // tags and attributes must NOT be written when device confirmation failed
             coVerify(exactly = 0) { mockStorage.addTags(any()) }
@@ -511,8 +506,8 @@ class AppoxeeImplUnitTest {
             mockMigrationHelper.fetchRegistrationData()
             mockAppoxeeAdapter.register(mockRegisterDevice)
             sut.updateOptStatus(null, mockOldRegistration, refreshDevice = false)
-            mockMigrationHelper.deleteOldRegistration()
             mockAppoxeeAdapter.getDevice()
+            mockMigrationHelper.deleteOldRegistration()
         }
     }
 

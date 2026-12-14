@@ -5,6 +5,7 @@ import androidx.core.content.edit
 import com.appoxee.internal.migration.data.OldRegistration
 import com.appoxee.internal.util.Logger
 import com.appoxee.shared.AppoxeeOptions
+import com.appoxee.shared.NotificationMode
 import org.json.JSONObject
 import java.io.File
 
@@ -33,7 +34,12 @@ internal class MigrationHelperImpl(context: Context) : MigrationHelper {
                 sdkKey = sdkKey,
                 appId = appId,
                 tenantId = tenantId
-            )
+            ).apply {
+                // v6 persisted this enum as an ordinal. Keep its push display preference on cold start.
+                val mode = preferences.all["notification_mode"] as? Int
+                notificationMode = mode?.let { NotificationMode.entries.getOrNull(it) }
+                    ?: NotificationMode.BACKGROUND_AND_FOREGROUND
+            }
         }
         return null
     }

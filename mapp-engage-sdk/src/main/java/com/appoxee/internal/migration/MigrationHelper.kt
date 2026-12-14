@@ -19,3 +19,7 @@ internal interface MigrationHelper {
 
     fun deleteOldRegistration()
 }
+
+internal fun AppoxeeOptions.sameRegistrationChannel(other: AppoxeeOptions?): Boolean =
+    other != null && server.value == other.server.value && sdkKey == other.sdkKey &&
+        appId == other.appId && tenantId == other.tenantId

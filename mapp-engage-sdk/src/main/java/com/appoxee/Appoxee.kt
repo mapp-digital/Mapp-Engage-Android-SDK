@@ -6,8 +6,15 @@ import android.content.Context
 import android.os.Looper
 import androidx.annotation.VisibleForTesting
 import com.appoxee.internal.AppoxeeImpl
+import com.appoxee.internal.container.AppoxeeContainer
+import com.appoxee.internal.container.PushContainer
 import com.appoxee.internal.model.response.DevicePayload
 import com.appoxee.internal.network.Call
+import com.appoxee.internal.ui.push.base.PendingPushWorker
+import com.appoxee.internal.ui.push.base.PushDelivery
+import com.appoxee.internal.ui.push.base.PushTarget
+import com.appoxee.internal.ui.push.base.deliverPush
+import com.appoxee.internal.ui.push.base.readPushRegistration
 import com.appoxee.internal.util.DispatchersProvider
 import com.appoxee.internal.util.DispatchersProviderImpl
 import com.appoxee.internal.util.Logger
@@ -19,6 +26,13 @@ import com.appoxee.shared.InboxMessagesResponse
 import com.appoxee.shared.LocalPushBroadcast
 import com.appoxee.shared.MessageStatus
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Engage SDK public API for usage in client's application
@@ -42,6 +56,7 @@ interface Appoxee {
         internal var instanceFactory: (Application, AppoxeeOptions?, DispatchersProvider) -> Appoxee =
             defaultInstanceFactory
         private val dispatchersProvider: DispatchersProvider = DispatchersProviderImpl()
+        private val messagingScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
 
         /**
          * Initialization method for the SDK.
@@ -86,6 +101,85 @@ interface Appoxee {
             return mInstance ?: synchronized(instanceLock) {
                 mInstance ?: throw NullPointerException("Must call engage() first!!!")
             }
+        }
+
+        internal fun handlePushFromMessagingService(application: Application, message: RemoteMessage) {
+            // The process owns the handoff to WorkManager after the Firebase callback returns.
+            messagingScope.launch {
+                try {
+                    val sdk = mInstance as? AppoxeeImpl
+                    if (sdk?.isReady() == true) {
+                        sdk.handlePushMessage(message)
+                        return@launch
+                    }
+
+                    val container = sdk?.appoxeeContainer ?: AppoxeeContainer.getInstance(application)
+                    val cached = deliverCachedPush(application, container, message, target = null)
+                    if (cached != null && cached != PushDelivery.RETRY) return@launch
+
+                    if (message.priority == RemoteMessage.PRIORITY_HIGH) {
+                        engage(application)
+                        instance().handlePushMessage(message)
+                        return@launch
+                    }
+                    val registration = container.readPushRegistration(currentPushOptions())
+                    val target = registration?.targetFor(message)
+                    if (target == null) {
+                        Logger.d(TAG, "Discarding a pending push without a known registration target")
+                        return@launch
+                    }
+                    PendingPushWorker.enqueue(application, message, target)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Logger.e(TAG, "Could not dispatch an incoming push", error)
+                }
+            }
+        }
+
+        private fun currentPushOptions(): AppoxeeOptions? =
+            (mInstance as? AppoxeeImpl)?.initialization?.configuration
+
+        private suspend fun deliverCachedPush(
+            application: Application,
+            container: AppoxeeContainer,
+            message: RemoteMessage,
+            target: PushTarget?,
+            expiresAt: Long = Long.MAX_VALUE,
+        ): PushDelivery? {
+            if (message.data["content_available"].toBoolean()) return null
+            return container.pushBroadcastMutex.withLock {
+                val cached = container.readPushRegistration(currentPushOptions()) ?: return@withLock null
+                val active = currentPushOptions()
+                val boundTarget = target ?: cached.targetFor(message)
+                if (!cached.canRenderLocally) return@withLock null
+                if (boundTarget != null &&
+                    (!boundTarget.matchesChannel(active ?: cached.options) ||
+                        !boundTarget.matchesDevice(checkNotNull(cached.device)))
+                ) return@withLock PushDelivery.DISCARDED
+                if (System.currentTimeMillis() >= expiresAt) return@withLock PushDelivery.DISCARDED
+                Logger.init(application, cached.options.logType)
+                PushContainer(application, container).deliverPush(application, message)
+            }
+        }
+
+        internal suspend fun processPendingPush(
+            application: Application,
+            message: RemoteMessage,
+            target: PushTarget,
+            expiresAt: Long,
+        ): PushDelivery {
+            val container = (mInstance as? AppoxeeImpl)?.appoxeeContainer ?: AppoxeeContainer.getInstance(application)
+            val registration = container.readPushRegistration(currentPushOptions()) ?: return PushDelivery.RETRY
+            if (!target.matchesChannel(registration.options)) return PushDelivery.DISCARDED
+            deliverCachedPush(application, container, message, target, expiresAt)?.let { return it }
+            val sdk = withContext(Dispatchers.Main.immediate) {
+                val configured = currentPushOptions()
+                if (configured != null && !target.matchesChannel(configured)) return@withContext null
+                engage(application)
+                instance() as AppoxeeImpl
+            } ?: return PushDelivery.DISCARDED
+            return sdk.processPendingPush(message, target, expiresAt)
         }
 
         @VisibleForTesting

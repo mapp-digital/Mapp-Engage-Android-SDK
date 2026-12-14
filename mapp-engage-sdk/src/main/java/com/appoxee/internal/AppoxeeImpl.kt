@@ -11,8 +11,12 @@ import com.appoxee.internal.container.ActionContainer
 import com.appoxee.internal.container.AppoxeeContainer
 import com.appoxee.internal.container.InAppContainer
 import com.appoxee.internal.container.PushContainer
+import com.appoxee.internal.ui.push.base.PushDelivery
+import com.appoxee.internal.ui.push.base.PushTarget
+import com.appoxee.internal.ui.push.base.deliverPush
 import com.appoxee.internal.migration.MigrationHelper
 import com.appoxee.internal.migration.data.OldRegistration
+import com.appoxee.internal.migration.sameRegistrationChannel
 import com.appoxee.internal.model.request.RegisterDevice
 import com.appoxee.internal.model.response.DevicePayload
 import com.appoxee.internal.model.response.inbox.InboxMessageDto
@@ -167,6 +171,7 @@ internal open class AppoxeeImpl(
         val differentChannel = !previous.hasSameChannel(next)
 
         initializationJob.cancel()
+        previous.complete(ready = false)
         initialization = next
         mIsReady.set(false)
         if (differentChannel) {
@@ -214,16 +219,17 @@ internal open class AppoxeeImpl(
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal suspend fun initializeSdk() = withContext(dispatcherProvider.defaultDispatcher) {
         val attempt = runningInitialization
-        val currentOptions = options
+        val requestedOptions = options
         val savedOptions = storage.getInitOptions()
+        val currentOptions = requestedOptions ?: savedOptions ?: getLegacyStartupOptions()
         currentCoroutineContext().ensureActive()
-        attempt.resolveSavedConfiguration(savedOptions)
-        if (currentOptions == null) {
-            Logger.init(application, savedOptions?.logType ?: AppoxeeOptions.LogLevel.DEBUG)
+        attempt.resolveSavedConfiguration(currentOptions)
+        options = currentOptions
+        if (requestedOptions == null) {
+            Logger.init(application, currentOptions.logType)
         }
-        Logger.d(TAG, "OPTIONS provided: ${currentOptions != null}")
-        // save config to local storage if not null
-        if (currentOptions != null) {
+        Logger.d(TAG, "OPTIONS provided: ${requestedOptions != null}")
+        if (requestedOptions != null || savedOptions == null) {
             appoxeeContainer.pushBroadcastMutex.withLock {
                 if (!currentOptions.areEquals(savedOptions)) {
                     storage.clearRegistration()
@@ -233,8 +239,6 @@ internal open class AppoxeeImpl(
                 // always store options for possible changes of other attributes, not used for comparing
                 storage.saveInitOptions(currentOptions)
             }
-        } else {
-            checkNotNull(savedOptions) { "Engage SDK wasn't supplied with initialization parameters!" }
         }
 
         // check device registration
@@ -251,32 +255,39 @@ internal open class AppoxeeImpl(
         fetchAppConfig()
     }
 
+    private suspend fun getLegacyStartupOptions(): AppoxeeOptions {
+        val legacyOptions = migrationHelper.getRegistrationOptions()?.takeIf {
+            it.sdkKey.isNotBlank() && it.appId.isNotBlank() && it.tenantId.isNotBlank()
+        }
+        // v6 treats the persisted alias as its registration marker.
+        check(legacyOptions != null && !migrationHelper.fetchRegistrationData()?.alias.isNullOrBlank()) {
+            "Engage SDK wasn't supplied with initialization parameters!"
+        }
+        return legacyOptions
+    }
+
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal suspend fun validateRegistration(): DevicePayload? {
-        // get cached device from local storage
-        val devicePayload: DevicePayload? = storage.getDevicePayload()
-
-        // get cached registration data used to register device on server
+        val oldOptions = migrationHelper.getRegistrationOptions()
+        val oldRegistration = oldOptions?.let { migrationHelper.fetchRegistrationData() }
+        val devicePayload = storage.getDevicePayload()
         val savedRegisterPayload = storage.getRegistrationDevice()
-
-        // calculate current registration data of device
         val newRegisterPayload = deviceProvider.generateRegistrationDevice()
 
-        val validatedDevicePayload =
-            if (devicePayload?.udidHashed != null) {
-                validateExistingRegistration(
-                    devicePayload = devicePayload,
-                    savedRegisterPayload = savedRegisterPayload,
-                    newRegisterPayload = newRegisterPayload
-                )
-            } else {
-                validateMissingRegistration(devicePayload, newRegisterPayload)
-            }
+        val validatedDevice = when {
+            !oldRegistration?.alias.isNullOrBlank() && options?.sameRegistrationChannel(oldOptions) == true ->
+                migrateSameChannelRegistration(oldRegistration)
+            devicePayload?.udidHashed != null ->
+                validateExistingRegistration(devicePayload, savedRegisterPayload, newRegisterPayload)
+            else -> registerNewDevice(newRegisterPayload, devicePayload, oldRegistration)
+        }
 
-        saveValidatedRegistration(newRegisterPayload, validatedDevicePayload)
-
-        // returns device payload
-        return validatedDevicePayload
+        // A device lookup can cache its response before the rest of migration completes.
+        // Keep the v6 source until the registration and imported data have been saved.
+        if (!validatedDevice.hasValidUdid()) return null
+        saveValidatedRegistration(newRegisterPayload, validatedDevice)
+        if (oldOptions != null) migrationHelper.deleteOldRegistration()
+        return validatedDevice
     }
 
     private fun notifyMappIntelligence(devicePayload: DevicePayload?) {
@@ -333,50 +344,13 @@ internal open class AppoxeeImpl(
         return appoxeeAdapter.getDevice()
     }
 
-    private suspend fun validateMissingRegistration(
-        currentDevicePayload: DevicePayload?,
-        newRegisterPayload: RegisterDevice
-    ): DevicePayload? {
-        // check if device registered with older version (v6) and needs to be migrated
-        val oldOptions = migrationHelper.getRegistrationOptions()
-
-        // get old registration options
-        val oldRegistration = migrationHelper.fetchRegistrationData()
-
-        // if channel is unchanged, reuse device registration and do not register device again.
-        // migrate registration to SDK v7 structure and delete SDK v6 registration data.
-        val devicePayload =
-            if (options?.areEquals(oldOptions) == true) {
-                migrateSameChannelRegistration(oldRegistration)
-            } else {
-                currentDevicePayload
-            }
-
-        // Device payload is null if device was not previously registered or if channel data were changed.
-        // In this case, register new device and update optIn/optOut state
-        return if (devicePayload?.udidHashed != null) {
-            devicePayload
-        } else {
-            registerNewDevice(newRegisterPayload, devicePayload, oldRegistration)
-        }
-    }
-
     private suspend fun migrateSameChannelRegistration(
         oldRegistration: OldRegistration?
     ): DevicePayload? {
         val devicePayload = appoxeeAdapter.getDevice()
-
-        // update only optOut state to refresh firebase token if it is changed
+        if (!devicePayload.hasValidUdid()) return null
         updateOptStatus(devicePayload, oldRegistration)
-
-        // delete old registration data only if migration succeeded;
-        // if getDevice() failed (e.g. network error), keep v6 data so the
-        // migration can be retried on the next launch instead of re-registering.
-        if (devicePayload.hasValidUdid()) {
-            seedMigratedRegistration(oldRegistration)
-            migrationHelper.deleteOldRegistration()
-        }
-
+        seedMigratedRegistration(oldRegistration)
         return devicePayload
     }
 
@@ -399,9 +373,6 @@ internal open class AppoxeeImpl(
 
         // update optIn or optOut status with firebase token
         updateOptStatus(devicePayload, oldRegistration, refreshDevice = false)
-
-        // delete old registration data if still exists
-        migrationHelper.deleteOldRegistration()
 
         // get device payload from server after new registration
         Logger.d(TAG, "validateRegistration - new device registered; udidHashed != null")
@@ -708,12 +679,15 @@ internal open class AppoxeeImpl(
             if (initialization !== attempt) return@withContext
             val work = channelWork
             mIsReady.set(status)
-            if (status) changingChannel = false
+            if (status) {
+                changingChannel = false
+                attempt.complete(ready = true)
+            }
             observersProvider.notify(status, mappResult)
             if (status) work.scope.launch(dispatcherProvider.defaultDispatcher) {
                 while (isReady() && initialization === attempt && channelWork === work) {
                     val msg = pushQueue.poll() ?: break
-                    pushContainer.pushManager.handlePushMessage(application.applicationContext, msg)
+                    pushContainer.deliverPush(application.applicationContext, msg)
                 }
             }
         }
@@ -754,13 +728,40 @@ internal open class AppoxeeImpl(
         work.scope.launch {
             if (channelWork !== work) return@launch
             if (isReady()) {
-                pushContainer.pushManager.handlePushMessage(
-                    application.applicationContext,
-                    remoteMessage
-                )
+                pushContainer.deliverPush(application.applicationContext, remoteMessage)
             } else {
                 pushQueue.add(remoteMessage)
             }
+        }
+    }
+
+    internal suspend fun processPendingPush(
+        message: RemoteMessage,
+        target: PushTarget,
+        expiresAt: Long,
+    ): PushDelivery {
+        val attempt = initialization
+        val work = channelWork
+        if (!attempt.awaitReady()) return PushDelivery.RETRY
+
+        val delivery = work.scope.async {
+            if (initialization !== attempt || channelWork !== work || !isReady()) {
+                return@async PushDelivery.RETRY
+            }
+            if (!target.matchesChannel(attempt.configuration)) return@async PushDelivery.DISCARDED
+            val device = storage.getDevicePayload() ?: return@async PushDelivery.RETRY
+            if (!target.matchesDevice(device) || System.currentTimeMillis() >= expiresAt) {
+                return@async PushDelivery.DISCARDED
+            }
+            pushContainer.deliverPush(application.applicationContext, message)
+        }
+        return try {
+            delivery.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            PushDelivery.RETRY
+        } finally {
+            delivery.cancel()
         }
     }
 

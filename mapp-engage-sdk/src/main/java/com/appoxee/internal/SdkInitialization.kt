@@ -1,6 +1,7 @@
 package com.appoxee.internal
 
 import com.appoxee.shared.AppoxeeOptions
+import kotlinx.coroutines.CompletableDeferred
 
 /** Configuration and outcome of one SDK initialization, independent of observer timing. */
 internal class SdkInitialization(options: AppoxeeOptions?) {
@@ -13,6 +14,8 @@ internal class SdkInitialization(options: AppoxeeOptions?) {
     @Volatile
     var status = Status.INITIALIZING
         private set
+
+    private val ready = CompletableDeferred<Boolean>()
 
     fun canReuse(requested: AppoxeeOptions?): Boolean =
         status != Status.FAILED &&
@@ -32,5 +35,8 @@ internal class SdkInitialization(options: AppoxeeOptions?) {
 
     fun complete(ready: Boolean) {
         status = if (ready) Status.READY else Status.FAILED
+        this.ready.complete(ready)
     }
+
+    suspend fun awaitReady(): Boolean = ready.await()
 }

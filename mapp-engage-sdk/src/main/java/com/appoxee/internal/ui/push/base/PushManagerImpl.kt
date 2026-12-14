@@ -96,13 +96,7 @@ internal class PushManagerImpl(
         }
     }
 
-    override fun isPushMessageFromMapp(remoteMessage: RemoteMessage): Boolean {
-        return try {
-            !remoteMessage.data["p"].isNullOrBlank()
-        } catch (e: Exception) {
-            false
-        }
-    }
+    override fun isPushMessageFromMapp(remoteMessage: RemoteMessage): Boolean = remoteMessage.isMappPush()
 
     override suspend fun handleSilentPush(pushData: PushData) {
         if (SilentType.SYS_OPТ_IN.value == pushData.silentType) {

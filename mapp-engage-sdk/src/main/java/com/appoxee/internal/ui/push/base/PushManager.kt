@@ -3,8 +3,37 @@ package com.appoxee.internal.ui.push.base
 import android.app.Notification
 import android.content.Context
 import androidx.annotation.Keep
+import com.appoxee.internal.container.PushContainer
+import com.appoxee.internal.network.exceptions.DeviceNotRegisteredException
+import com.appoxee.internal.network.exceptions.ServerException
+import com.appoxee.internal.network.exceptions.UnknownNetworkException
 import com.appoxee.internal.ui.push.model.PushData
+import com.appoxee.internal.util.Logger
 import com.google.firebase.messaging.RemoteMessage
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+
+internal fun RemoteMessage.isMappPush(): Boolean = try {
+    !data["p"].isNullOrBlank()
+} catch (e: Exception) {
+    false
+}
+
+internal suspend fun PushContainer.deliverPush(context: Context, message: RemoteMessage): PushDelivery =
+    try {
+        pushManager.handlePushMessage(context, message)
+        PushDelivery.HANDLED
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        if (error is Error) throw error
+        Logger.e("MappPush", "Could not process an incoming push", error)
+        when (error) {
+            is DeviceNotRegisteredException, is IOException, is ServerException,
+            is UnknownNetworkException -> PushDelivery.RETRY
+            else -> PushDelivery.FAILED
+        }
+    }
 
 @Keep
 internal interface PushManager {
