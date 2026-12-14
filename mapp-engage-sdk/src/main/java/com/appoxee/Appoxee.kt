@@ -103,8 +103,7 @@ interface Appoxee {
             }
         }
 
-        internal fun handlePushFromMessagingService(application: Application, message: RemoteMessage) {
-            // The process owns the handoff to WorkManager after the Firebase callback returns.
+        internal fun handleHighPriorityPush(application: Application, message: RemoteMessage) {
             messagingScope.launch {
                 try {
                     val sdk = mInstance as? AppoxeeImpl
@@ -112,29 +111,33 @@ interface Appoxee {
                         sdk.handlePushMessage(message)
                         return@launch
                     }
-
                     val container = sdk?.appoxeeContainer ?: AppoxeeContainer.getInstance(application)
                     val cached = deliverCachedPush(application, container, message, target = null)
                     if (cached != null && cached != PushDelivery.RETRY) return@launch
 
-                    if (message.priority == RemoteMessage.PRIORITY_HIGH) {
-                        engage(application)
-                        instance().handlePushMessage(message)
-                        return@launch
-                    }
-                    val registration = container.readPushRegistration(currentPushOptions())
-                    val target = registration?.targetFor(message)
-                    if (target == null) {
-                        Logger.d(TAG, "Discarding a pending push without a known registration target")
-                        return@launch
-                    }
-                    PendingPushWorker.enqueue(application, message, target)
+                    engage(application)
+                    instance().handlePushMessage(message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    Logger.e(TAG, "Could not dispatch an incoming push", error)
+                    Logger.e(TAG, "Could not dispatch a high-priority push", error)
                 }
             }
+        }
+
+        internal suspend fun persistPendingPush(application: Application, message: RemoteMessage) {
+            val sdk = mInstance as? AppoxeeImpl
+            val container = sdk?.appoxeeContainer ?: AppoxeeContainer.getInstance(application)
+            val registration = container.readPushRegistration(sdk?.initialization?.configuration)
+            val target = registration?.targetFor(message)
+            if (registration == null || target == null) {
+                Logger.d(TAG, "Discarding a pending push without a known registration target")
+                return
+            }
+
+            // An established v7 device can display a regular push from local data.
+            val needsNetwork = !registration.canRenderLocally || message.data["content_available"].toBoolean()
+            PendingPushWorker.enqueue(application, message, target, needsNetwork)
         }
 
         private fun currentPushOptions(): AppoxeeOptions? =

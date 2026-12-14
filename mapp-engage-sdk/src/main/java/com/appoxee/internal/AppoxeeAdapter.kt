@@ -43,12 +43,13 @@ internal class AppoxeeAdapter(
     internal suspend fun register(deviceModel: RegisterDevice): RegisterPayload? = identityMutex.withLock {
         if (storage.getLogoutState() != null) return@withLock null
         val response = engageApi.registerDevice(deviceModel)
-        val payload = if (response.isSuccess()) response.data?.payload else null
+        val payload = response.takeIf { it.isAccepted() }?.data?.payload
+            ?.takeIf { it.dmcUserId.isNotBlank() }
         payload?.let {
             val device = storage.getDevicePayload()
             storage.saveDevicePayload(
                 DevicePayload(
-                    dmcUserId = it.dmcUserId.takeIf { id -> id.isNotBlank() } ?: device?.dmcUserId,
+                    dmcUserId = it.dmcUserId,
                     udidHashed = device?.udidHashed,
                     pushTokenBk = device?.pushTokenBk,
                     pushToken = device?.pushToken,
@@ -117,6 +118,20 @@ internal class AppoxeeAdapter(
     internal suspend fun getDevice(): DevicePayload? = identityMutex.withLock {
         refreshDevice(storage.getLogoutState())
     }
+
+    internal suspend fun confirmRegistration(dmcUserId: String, pushEnabled: Boolean): DevicePayload? =
+        identityMutex.withLock {
+            val response = engageApi.getDevice()
+            val device = response.takeIf { it.isAccepted() }?.data?.payload ?: return@withLock null
+            val hasPushToken = !device.pushToken.isNullOrBlank()
+            if (device.dmcUserId != dmcUserId || device.udidHashed.isNullOrBlank() || hasPushToken != pushEnabled) {
+                return@withLock null
+            }
+
+            storage.saveDevicePayload(device)
+            storage.updateDeviceFetchTimestamp()
+            device
+        }
 
     private suspend fun refreshDevice(logoutState: LogoutState?): DevicePayload? {
         if (logoutState?.requiresRegistration == true) return null
@@ -297,10 +312,7 @@ internal class AppoxeeAdapter(
         val state = existingState ?: beginLogout(cachedDevice, pushEnabled) ?: return@withLock false
         val anonymous = if (state.requiresRegistration) {
             registerAnonymous(registration, state, pushEnabled, retrying = existingState != null)
-                ?: run {
-                    if (existingState == null) storage.saveLogoutState(null, cachedDevice)
-                    return@withLock false
-                }
+                ?: return@withLock false
         } else {
             state.copy(pushEnabled = pushEnabled).also { next ->
                 val device = cachedDevice?.takeIf(next::matches)

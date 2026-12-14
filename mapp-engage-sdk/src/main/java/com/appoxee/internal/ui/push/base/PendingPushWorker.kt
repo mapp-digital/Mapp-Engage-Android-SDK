@@ -13,6 +13,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import com.appoxee.Appoxee
 import com.appoxee.internal.util.Logger
 import com.google.firebase.messaging.RemoteMessage
@@ -71,20 +72,27 @@ internal class PendingPushWorker(context: Context, params: WorkerParameters) :
         private const val CONTACT = "contact"
         private const val ALIAS = "alias"
 
-        internal fun enqueue(context: Context, message: RemoteMessage, target: PushTarget) {
+        internal suspend fun enqueue(
+            context: Context,
+            message: RemoteMessage,
+            target: PushTarget,
+            needsNetwork: Boolean,
+        ) {
+            val network = if (needsNetwork) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED
             val work = OneTimeWorkRequestBuilder<PendingPushWorker>()
                 .setInputData(inputFor(message, target))
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(network).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .addTag(TAG)
                 .build()
             val manager = WorkManager.getInstance(context)
             val messageId = message.messageId
-            if (messageId.isNullOrBlank()) {
+            val operation = if (messageId.isNullOrBlank()) {
                 manager.enqueue(work)
             } else {
                 manager.enqueueUniqueWork("$TAG:$messageId", ExistingWorkPolicy.KEEP, work)
             }
+            operation.await()
         }
 
         internal fun inputFor(message: RemoteMessage, target: PushTarget): Data {

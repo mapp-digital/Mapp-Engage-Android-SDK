@@ -103,10 +103,9 @@ class MigrationEndToEndTest {
         val realMigration = MigrationHelperImpl(context)
         val mockAdapter = spyk(AppoxeeAdapter(mockk(relaxed = true), storage)) {
             coEvery { getDevice() } returns fakeDevice
-            coEvery { register(any()) } coAnswers {
-                storage.saveDevicePayload(fakeDevice)
-                RegisterPayload(checkNotNull(fakeDevice.dmcUserId), fakeDevice.alias)
-            }
+            val id = checkNotNull(fakeDevice.dmcUserId)
+            coEvery { register(any()) } returns RegisterPayload(id, fakeDevice.alias)
+            coEvery { confirmRegistration(id, true) } returns fakeDevice
         }
         val sut = spyk(AppoxeeImpl(context as Application, options, dispatchers, ObserversProvider()))
         every { sut.storage } returns storage

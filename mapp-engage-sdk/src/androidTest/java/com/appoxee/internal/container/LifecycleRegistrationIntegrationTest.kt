@@ -13,6 +13,7 @@ import com.appoxee.Appoxee
 import com.appoxee.internal.AppoxeeImpl
 import com.appoxee.internal.model.request.RegisterDevice
 import com.appoxee.internal.model.response.DevicePayload
+import com.appoxee.internal.model.response.RegisterPayload
 import com.appoxee.internal.TestDispatchersProvider
 import com.appoxee.internal.SdkInitialization
 import com.appoxee.internal.stats.StatsClient
@@ -409,7 +410,9 @@ class LifecycleRegistrationIntegrationTest {
         coEvery { container.deviceProvider.generateRegistrationDevice() } returns registration
         coEvery { container.migrationHelper.getRegistrationOptions() } returns null
         coEvery { container.migrationHelper.fetchRegistrationData() } returns null
-        coEvery { container.appoxeeAdapter.register(any()) } returns null
+        val newDevice = DevicePayload(dmcUserId = "new-contact", udidHashed = "test-device")
+        coEvery { container.appoxeeAdapter.register(any()) } returns RegisterPayload("new-contact", "AUTO_test")
+        coEvery { container.appoxeeAdapter.confirmRegistration("new-contact", false) } returns newDevice
         coEvery { container.appoxeeAdapter.getDevice() } returns device
         val messaging = mockk<FirebaseMessaging>()
         mockkStatic(FirebaseMessaging::class)

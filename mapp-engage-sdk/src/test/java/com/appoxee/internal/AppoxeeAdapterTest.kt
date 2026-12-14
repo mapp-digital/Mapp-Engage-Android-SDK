@@ -261,6 +261,24 @@ class AppoxeeAdapterTest {
     }
 
     @Test
+    fun `confirm registration only saves the registered contact with the requested push state`() = runTest {
+        val old = DevicePayload(dmcUserId = "old-user", udidHashed = "backend-device", pushToken = "token")
+        val disabled = DevicePayload(dmcUserId = "new-user", udidHashed = "backend-device")
+        val enabled = DevicePayload(dmcUserId = "new-user", udidHashed = "backend-device", pushToken = "token")
+        coEvery { engageApi.getDevice() } returnsMany listOf(old, disabled, enabled)
+            .map { Response.success(200, ResponseData(payload = it)) }
+
+        Truth.assertThat(appoxeeAdapter.confirmRegistration("new-user", true)).isNull()
+        Truth.assertThat(appoxeeAdapter.confirmRegistration("new-user", true)).isNull()
+        coVerify(exactly = 0) { storage.saveDevicePayload(any()) }
+        coVerify(exactly = 0) { storage.updateDeviceFetchTimestamp() }
+
+        Truth.assertThat(appoxeeAdapter.confirmRegistration("new-user", true)).isEqualTo(enabled)
+        coVerify(exactly = 1) { storage.saveDevicePayload(enabled) }
+        coVerify(exactly = 1) { storage.updateDeviceFetchTimestamp() }
+    }
+
+    @Test
     fun `register preserves cached fields not supplied by response`() = runTest {
         val deviceModel = mockk<RegisterDevice>()
         coEvery { storage.getDevicePayload() } returns DevicePayload(

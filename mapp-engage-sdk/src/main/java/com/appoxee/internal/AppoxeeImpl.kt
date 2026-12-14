@@ -277,13 +277,8 @@ internal open class AppoxeeImpl(
     internal suspend fun validateRegistration(): DevicePayload? {
         storage.getLogoutState()?.let { state ->
             if (!state.logoutComplete) {
-                applyLogout(state.pushEnabled)
-                val device = storage.getDevicePayload()
-                if (device != null) return device
-                // Recovery failed: clear the broken logout state and fall through
-                // to the normal registration path to register a fresh anonymous device.
-                storage.saveLogoutState(null, null)
-                return@let
+                if (!applyLogout(state.pushEnabled)) return null
+                return storage.getDevicePayload()
             }
 
             val cachedDevice = storage.getDevicePayload()?.takeIf(state::matches)
@@ -397,26 +392,14 @@ internal open class AppoxeeImpl(
         devicePayload: DevicePayload?,
         oldRegistration: OldRegistration?
     ): DevicePayload? {
-        val registration = appoxeeAdapter.register(newRegisterPayload) ?: return null
-        if (registration.dmcUserId.isBlank()) return null
-
+        // The register response is saved before readback, so startup can retry the same identity.
+        val registeredId = devicePayload?.dmcUserId?.takeIf(String::isNotBlank)
+            ?: appoxeeAdapter.register(newRegisterPayload)?.dmcUserId?.takeIf(String::isNotBlank)
+            ?: return null
+        val pushEnabled = !devicePayload?.pushToken.isNullOrEmpty() || oldRegistration?.pushEnabled == true
         updateOptStatus(devicePayload, oldRegistration, refreshDevice = false)
 
-        // A lookup by hardware key could return a previous registration after reinstall.
-        val stored = storage.getDevicePayload()?.takeIf { it.dmcUserId == registration.dmcUserId }
-            ?: return null
-        Logger.d(TAG, "validateRegistration - new device registered; udidHashed != null")
-        val registered = if (stored.udidHashed != null) stored else {
-            DevicePayload(
-                dmcUserId = stored.dmcUserId,
-                udidHashed = deviceProvider.getUniqueDeviceId(),
-                pushTokenBk = stored.pushTokenBk,
-                pushToken = stored.pushToken,
-                alias = stored.alias,
-            ).also { storage.saveDevicePayload(it) }
-        }
-        storage.updateDeviceFetchTimestamp()
-        return registered
+        return appoxeeAdapter.confirmRegistration(registeredId, pushEnabled)
     }
 
     private suspend fun saveValidatedRegistration(
@@ -442,6 +425,8 @@ internal open class AppoxeeImpl(
         Logger.d(TAG, "updateOptStatus()")
         val pushToken = try {
             FirebaseMessaging.getInstance().token.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Logger.e(TAG, "updateOptStatus() - failed to fetch push token: $e")
             return
@@ -460,6 +445,8 @@ internal open class AppoxeeImpl(
                     appoxeeAdapter.optOut(pushToken, refreshDevice)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Logger.e(TAG, "updateOptStatus() - failed to update opt status: $e")
         }

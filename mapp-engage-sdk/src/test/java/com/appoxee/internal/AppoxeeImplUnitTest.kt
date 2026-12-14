@@ -237,24 +237,25 @@ class AppoxeeImplUnitTest {
     }
 
     @Test
-    fun `fresh installation uses the identity from the register response`() = runTest {
-        var cachedDevice: DevicePayload? = null
-        coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
+    fun `fresh installation confirms the identity from the register response`() = runTest {
+        val id = checkNotNull(mockDevicePayload.dmcUserId)
+        val registered = DevicePayload(dmcUserId = id, udidHashed = "server-device-id")
+        coEvery { mockStorage.getDevicePayload() } returns null
+        coEvery { mockMigrationHelper.getRegistrationOptions() } returns null
         coEvery { mockStorage.getRegistrationDevice() } returns null
         coEvery { mockDeviceProvider.generateRegistrationDevice() } returns mockRegisterDevice
-        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } coAnswers {
-            cachedDevice = mockDevicePayload
-            RegisterPayload(checkNotNull(mockDevicePayload.dmcUserId), mockDevicePayload.alias)
-        }
+        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } returns RegisterPayload(id, "AUTO_test")
+        coEvery { mockAppoxeeAdapter.confirmRegistration(id, false) } returns registered
         coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
 
-        Truth.assertThat(sut.validateRegistration()).isEqualTo(mockDevicePayload)
+        Truth.assertThat(sut.validateRegistration()).isEqualTo(registered)
 
         coVerifyOrder {
             mockAppoxeeAdapter.register(mockRegisterDevice)
             sut.updateOptStatus(null, null, refreshDevice = false)
+            mockAppoxeeAdapter.confirmRegistration(id, false)
             mockStorage.saveRegistrationDevice(mockRegisterDevice)
-            mockStorage.saveDevicePayload(mockDevicePayload)
+            mockStorage.saveDevicePayload(registered)
         }
         coVerify(exactly = 0) { mockAppoxeeAdapter.getDevice() }
     }
@@ -302,9 +303,11 @@ class AppoxeeImplUnitTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `fresh registration retains its identity even when a hardware lookup would return an old contact`() = testScope.runTest {
+    fun `fresh registration retries readback without replacing the accepted identity`() = testScope.runTest {
         advanceUntilIdle()
-        clearMocks(mockStorage, answers = false)
+        clearMocks(mockAppoxeeAdapter, mockStorage, answers = false)
+        val id = "registered-user"
+        val confirmed = DevicePayload(dmcUserId = id, udidHashed = "backend-device-id", alias = "AUTO_app_hash")
         var cachedDevice: DevicePayload? = null
         coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
         coEvery { mockStorage.saveDevicePayload(any()) } answers {
@@ -313,21 +316,18 @@ class AppoxeeImplUnitTest {
         coEvery { mockStorage.getRegistrationDevice() } returns null
         coEvery { mockDeviceProvider.generateRegistrationDevice() } returns mockRegisterDevice
         coEvery { mockMigrationHelper.getRegistrationOptions() } returns null
-        coEvery { mockMigrationHelper.fetchRegistrationData() } returns null
         coEvery { mockAppoxeeAdapter.register(any()) } coAnswers { callOriginal() }
         coEvery { mockEngageApi.registerDevice(any()) } returns Response.success(
-            200, ResponseData(payload = RegisterPayload("registered-user", "AUTO_app_hash"))
+            200, ResponseData(payload = RegisterPayload(id, "AUTO_app_hash"))
         )
         coEvery { sut.updateOptStatus(any(), any(), any()) } just runs
-        every { mockDeviceProvider.getUniqueDeviceId() } returns "local-device-id"
-        coEvery { mockAppoxeeAdapter.getDevice() } returns mockDevicePayload
+        coEvery { mockAppoxeeAdapter.confirmRegistration(id, false) } returnsMany listOf(null, confirmed)
 
-        val result = sut.validateRegistration()
+        Truth.assertThat(sut.validateRegistration()).isNull()
+        Truth.assertThat(cachedDevice?.udidHashed).isNull()
+        Truth.assertThat(sut.validateRegistration()).isEqualTo(confirmed)
 
-        Truth.assertThat(result?.dmcUserId).isEqualTo("registered-user")
-        Truth.assertThat(cachedDevice?.alias).isEqualTo("AUTO_app_hash")
-        Truth.assertThat(cachedDevice?.dmcUserId).isEqualTo("registered-user")
-        Truth.assertThat(cachedDevice?.udidHashed).isEqualTo("local-device-id")
+        coVerify(exactly = 1) { mockAppoxeeAdapter.register(mockRegisterDevice) }
         coVerify(exactly = 0) { mockAppoxeeAdapter.getDevice() }
         coVerify(exactly = 0) { mockStorage.saveDevicePayload(null) }
     }
@@ -490,12 +490,10 @@ class AppoxeeImplUnitTest {
                 tenantId = "888888"
             )
         )
-        var cachedDevice: DevicePayload? = null
-        coEvery { mockStorage.getDevicePayload() } answers { cachedDevice }
-        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } coAnswers {
-            cachedDevice = mockDevicePayload
-            RegisterPayload(checkNotNull(mockDevicePayload.dmcUserId), mockDevicePayload.alias)
-        }
+        val id = checkNotNull(mockDevicePayload.dmcUserId)
+        coEvery { mockStorage.getDevicePayload() } returns null
+        coEvery { mockAppoxeeAdapter.register(mockRegisterDevice) } returns RegisterPayload(id, mockDevicePayload.alias)
+        coEvery { mockAppoxeeAdapter.confirmRegistration(id, true) } returns mockDevicePayload
         coEvery { mockStorage.getRegistrationDevice() } coAnswers { null }
         coEvery { mockMigrationHelper.getRegistrationOptions() } coAnswers { oldOptions }
         coEvery { mockMigrationHelper.fetchRegistrationData() } coAnswers { mockOldRegistration }
@@ -511,6 +509,7 @@ class AppoxeeImplUnitTest {
             mockMigrationHelper.fetchRegistrationData()
             mockAppoxeeAdapter.register(mockRegisterDevice)
             sut.updateOptStatus(null, mockOldRegistration, refreshDevice = false)
+            mockAppoxeeAdapter.confirmRegistration(id, true)
             mockStorage.saveDevicePayload(mockDevicePayload)
             mockMigrationHelper.deleteOldRegistration()
         }
@@ -762,6 +761,29 @@ class AppoxeeImplUnitTest {
         sut.reengage(mockOptions)
         Truth.assertThat(sut.initialization).isSameInstanceAs(attempt)
         Truth.assertThat(sut.isReady()).isTrue()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `startup keeps a pending logout after failed recovery`() = testScope.runTest {
+        advanceUntilIdle()
+        clearMocks(mockStorage, mockAppoxeeAdapter, answers = false)
+        val pending = LogoutState("identified", "old-user", requiresRegistration = true, pushEnabled = true, logoutComplete = false)
+        val anonymous = DevicePayload(alias = "AUTO_app_hash", dmcUserId = "new-user", udidHashed = "device-id")
+        var device: DevicePayload? = null
+        coEvery { mockStorage.getLogoutState() } returns pending
+        coEvery { mockStorage.getDevicePayload() } answers { device }
+        coEvery { mockDeviceProvider.generateRegistrationDevice() } returns mockRegisterDevice
+        coEvery { mockAppoxeeAdapter.logout(mockRegisterDevice, true, any()) } returns false
+
+        Truth.assertThat(sut.validateRegistration()).isNull()
+        device = anonymous
+        Truth.assertThat(sut.validateRegistration()).isNull()
+
+        coEvery { mockAppoxeeAdapter.logout(mockRegisterDevice, true, any()) } returns true
+        Truth.assertThat(sut.validateRegistration()).isEqualTo(anonymous)
+        coVerify(exactly = 0) { mockStorage.saveLogoutState(null, null) }
+        coVerify(exactly = 0) { mockAppoxeeAdapter.register(any()) }
     }
 
     @Test
